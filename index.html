@@ -1378,10 +1378,12 @@
   <div class="tab-panel" id="panel-sbaelig" data-print-title="SBA Eligibility Screen">
     <div class="card">
       <h2>SBA Eligibility Screen <span style="font-weight:400;font-size:12px;color:var(--muted);">— applies to 7(a), Express, and 504</span></h2>
-      <div class="grid grid-2" style="margin-bottom:18px;">
+      <div class="grid grid-3" style="margin-bottom:18px;">
         <div class="stat"><div class="label">Eligibility Status</div><div class="value big" id="sbaEligStatus">–</div></div>
-        <div class="stat"><div class="label">Size Standard</div><div class="value" id="sbaEligSizeResult">–</div></div>
+        <div class="stat"><div class="label">Industry Size Test</div><div class="value" id="sbaEligSizeResult">–</div><div class="sub" id="sbaEligIndustrySub"></div></div>
+        <div class="stat"><div class="label">Alternative Size Test</div><div class="value" id="sbaEligAltResult">–</div><div class="sub" id="sbaEligAltSub"></div></div>
       </div>
+      <div id="sbaEligSizeDetail" style="font-size:13px;line-height:1.6;margin-bottom:12px;"></div>
       <div id="sbaEligFlags" style="font-size:13px;color:var(--text);"></div>
       <div class="footnote">This screens for the common disqualifiers — it isn't the full SBA SOP 50 10 eligibility checklist. A lender will run their own full review regardless.</div>
     </div>
@@ -1410,8 +1412,19 @@
           <div class="field"><label>Personal Guarantee — All 20%+ Owners?</label>
             <select id="sbaEligPG"><option value="yes" selected>Yes, all committed</option><option value="no">No / uncertain</option></select>
           </div>
-          <div class="field"><label>Borrower Annual Revenue</label><input type="number" id="sbaEligRevenue" value="" step="100000"></div>
-          <div class="field"><label>SBA Size Standard for This NAICS <span style="font-weight:400;">— verify at sba.gov/size-standards</span></label><input type="number" id="sbaEligSizeStandard" value="" step="500000"></div>
+        </div>
+        <div style="font-weight:600;font-size:13px;margin:16px 0 8px;">Size Standard <span style="font-weight:400;color:var(--muted);">— a borrower is "small" if it passes EITHER the industry test OR the alternative test. Include all affiliates in every figure below.</span></div>
+        <div class="grid grid-3">
+          <div class="field"><label>NAICS Code (primary activity)</label><input type="text" id="sbaEligNaics" list="sbaNaicsList" placeholder="Type a code or an industry word" autocomplete="off"><datalist id="sbaNaicsList"></datalist><div class="hint" id="sbaEligNaicsInfo">Use the activity that produces the largest share of receipts, not whatever code is on file.</div></div>
+          <div class="field"><label>Industry Size Standard <span style="font-weight:400;">— fills from NAICS, editable</span></label><input type="number" id="sbaEligSizeStandard" value="" step="500000"><div class="hint" id="sbaEligSizeStandardHint">Dollars of average annual receipts, or a headcount for employee-based codes</div></div>
+          <div class="field"><label>Standard Is Measured By</label>
+            <select id="sbaEligSizeBasis"><option value="receipts" selected>Average annual receipts ($)</option><option value="employees">Average employees</option></select>
+          </div>
+          <div class="field"><label>Avg Annual Receipts <span style="font-weight:400;">— last 5 fiscal years, incl. affiliates</span></label><input type="number" id="sbaEligRevenue" value="" step="100000"><div class="hint">Receipts = total income plus cost of goods sold on the tax return</div></div>
+          <div class="field"><label>Avg Employees <span style="font-weight:400;">— only for employee-based codes</span></label><input type="number" id="sbaEligEmployees" value="" step="1"></div>
+          <div></div>
+          <div class="field"><label>Tangible Net Worth <span style="font-weight:400;">— incl. affiliates</span></label><input type="number" id="sbaEligTNW" value="" step="100000"><div class="hint">Total assets less total liabilities less goodwill and other intangibles, most recent balance sheet</div></div>
+          <div class="field"><label>Avg Net Income After Federal Taxes <span style="font-weight:400;">— last 2 full fiscal years</span></label><input type="number" id="sbaEligNetIncome" value="" step="50000"><div class="hint">Exclude carry-over losses</div></div>
         </div>
       </div>
     </details>
@@ -2790,14 +2803,61 @@ function update(){
   var guarantorCreditBandVal = $('guarantorCreditBand').value;
   if(guarantorCreditBandVal==='fair') eligFlags.push('Guarantor credit is in the Fair band (620-679) — most SBA lenders overlay a 680+ floor on top of the SBA minimum; this deal may need a stronger co-guarantor or lender-specific exception.');
   if(guarantorCreditBandVal==='below') eligFlags.push('Guarantor credit is below 620 — well under what most SBA lenders will approve regardless of cash flow strength.');
-  var sizeStandardResult = '—';
-  if(sbaEligSizeStandard>0 && sbaEligRevenue>0){
-    if(sbaEligRevenue<=sbaEligSizeStandard){ sizeStandardResult = 'Within standard'; }
-    else { sizeStandardResult = 'Exceeds standard'; eligFlags.push('Borrower revenue ('+fmtUSD(sbaEligRevenue)+') exceeds the entered SBA size standard ('+fmtUSD(sbaEligSizeStandard)+') — business may not qualify as "small" for this NAICS code.'); }
-  } else if(sbaEligRevenue>0 && !(sbaEligSizeStandard>0)){
-    sizeStandardResult = 'Enter size standard to check';
+  // Size: SBA 7(a)/504 treat a borrower as small if it passes EITHER the industry (NAICS) standard
+  // OR the alternative standard (tangible net worth + 2-yr avg after-tax net income). Both caps come
+  // from Supabase (sba_size_standards / sba_alternative_standard) so a rule change is a data update.
+  var sizeData = window.SBA_SIZE || {};
+  var naicsRow = sbaFindNaics($('sbaEligNaics').value);
+  var sizeBasis = $('sbaEligSizeBasis').value;
+  var sbaEligEmployees = num('sbaEligEmployees');
+  var industryMeasure = sizeBasis==='employees' ? sbaEligEmployees : sbaEligRevenue;
+  var industryPass = null;
+  var industryNote = '';
+  if(naicsRow && naicsRow.basis==='assets'){
+    industryNote = 'Asset-based standard (depository institutions), not a receipts or headcount test';
+  } else if(sbaEligSizeStandard>0 && industryMeasure>0){
+    industryPass = industryMeasure<=sbaEligSizeStandard;
   }
-  $('sbaEligSizeResult').textContent = sizeStandardResult;
+  var stdLabel = sbaEligSizeStandard>0 ? (sizeBasis==='employees' ? Math.round(sbaEligSizeStandard).toLocaleString('en-US')+' employees' : fmtUSD(sbaEligSizeStandard)) : '';
+  var measureLabel = sizeBasis==='employees' ? Math.round(sbaEligEmployees).toLocaleString('en-US')+' employees' : fmtUSD(sbaEligRevenue);
+  if(industryPass===true) $('sbaEligSizeResult').innerHTML = '<span style="color:var(--good);">Passes</span>';
+  else if(industryPass===false) $('sbaEligSizeResult').innerHTML = '<span style="color:var(--bad);">Exceeds</span>';
+  else $('sbaEligSizeResult').textContent = industryNote ? 'N/A' : (sbaEligSizeStandard>0 ? 'Enter '+(sizeBasis==='employees'?'employees':'receipts') : 'Pick NAICS');
+  $('sbaEligIndustrySub').textContent = industryNote || ((naicsRow ? naicsRow.naics_code+' · ' : '') + (stdLabel ? 'cap '+stdLabel : ''));
+
+  var altStd = sizeData.alt;
+  var tnwEntered = $('sbaEligTNW').value.trim()!=='';
+  var niEntered = $('sbaEligNetIncome').value.trim()!=='';
+  var sbaEligTNW = num('sbaEligTNW'), sbaEligNetIncome = num('sbaEligNetIncome');
+  var altPass = null;
+  if(altStd && tnwEntered && niEntered){
+    altPass = sbaEligTNW<=altStd.tangible_net_worth_max && sbaEligNetIncome<=altStd.avg_net_income_max;
+  }
+  if(altPass===true) $('sbaEligAltResult').innerHTML = '<span style="color:var(--good);">Passes</span>';
+  else if(altPass===false) $('sbaEligAltResult').innerHTML = '<span style="color:var(--bad);">Exceeds</span>';
+  else $('sbaEligAltResult').textContent = altStd ? 'Enter TNW + net income' : (sizeData.loadError ? 'Not loaded' : '–');
+  $('sbaEligAltSub').textContent = altStd ? ('TNW ≤ '+fmtUSD(altStd.tangible_net_worth_max)+' and net income ≤ '+fmtUSD(altStd.avg_net_income_max)) : '';
+
+  var sizeDetail = [];
+  if(naicsRow){
+    sizeDetail.push('Coded as <strong>'+sbaEsc(naicsRow.naics_code+(naicsRow.exception_label?' ('+naicsRow.exception_label+')':'')+' '+naicsRow.title)+'</strong>. Confirm that describes what the business actually does. A wrong code is the most common cause of a size decline.');
+    var tableCap = naicsRow.basis==='receipts' ? naicsRow.value*1e6 : naicsRow.value;
+    if(naicsRow.basis!=='assets' && sbaEligSizeStandard>0 && (Math.abs(sbaEligSizeStandard-tableCap)>0.5 || sizeBasis!==naicsRow.basis)){
+      sizeDetail.push('<span style="color:var(--warn,#b7791f);">The size standard above was edited and no longer matches SBA\'s table for this code ('+(naicsRow.basis==='receipts'?fmtUSD(tableCap):Math.round(tableCap).toLocaleString('en-US')+' employees')+').</span>');
+    }
+  } else if($('sbaEligNaics').value.trim()!=='' && sizeData.rows){
+    sizeDetail.push('<span style="color:var(--warn,#b7791f);">"'+sbaEsc($('sbaEligNaics').value.trim())+'" isn\'t in SBA\'s size table. Pick a code from the list.</span>');
+  }
+  if(industryPass===false && altPass===true){
+    sizeDetail.push('<span style="color:var(--good);">Small under the alternative standard</span> even though '+measureLabel+' is over the '+stdLabel+' industry cap. If a lender declines on size, ask them to run the alternative test.');
+  }
+  if(industryPass===false && altPass===false){
+    eligFlags.push('Not small under either test: '+measureLabel+' exceeds the '+stdLabel+' industry cap, and tangible net worth or net income exceeds the alternative standard. Recheck the NAICS code and the affiliate list before ruling SBA out.');
+  } else if(industryPass===false && altPass===null){
+    eligFlags.push(measureLabel+' exceeds the '+stdLabel+' industry cap. Enter tangible net worth and 2-year average net income: the borrower may still qualify under the alternative standard.');
+  }
+  if(sizeData.effectiveLabel) sizeDetail.push('<span style="color:var(--muted);font-size:12px;">'+sbaEsc(sizeData.effectiveLabel)+'</span>');
+  $('sbaEligSizeDetail').innerHTML = sizeDetail.map(function(s){ return '<div style="margin-bottom:6px;">'+s+'</div>'; }).join('');
   var sbaEligible = eligFlags.length===0;
   $('sbaEligStatus').innerHTML = sbaEligible ? '<span style="color:var(--good);">Clear</span>' : '<span style="color:var(--bad);">'+eligFlags.length+' flag'+(eligFlags.length===1?'':'s')+'</span>';
   $('sbaEligFlags').innerHTML = eligFlags.length ? ('<ul style="margin:0;padding-left:20px;">'+eligFlags.map(function(f){return '<li style="margin-bottom:6px;">'+f+'</li>';}).join('')+'</ul>') : '<div style="color:var(--good);">No common disqualifiers flagged based on the inputs above.</div>';
@@ -3080,6 +3140,7 @@ var CLIENT_FACT_FIELDS = [
   'propertyValue','propertyNOI','preparedFor',
   'ablRequestedAmt','revRequestedAmt','factRequestedAmt','eqRequestedAmt','tlRequestedAmt','creRequestedAmt',
   'sba7aRequested','sbaExRequested','sba504ProjectCost','sbaEligRevenue','sbaEligSizeStandard',
+  'sbaEligNaics','sbaEligEmployees','sbaEligTNW','sbaEligNetIncome',
   'suPurchasePrice','suClosingCosts','suWCReserve','suOtherUses','suSeniorAmt','suSellerNote','suOtherDebt'
 ];
 function resetAllFieldsToDefaults(){
@@ -3095,6 +3156,32 @@ function resetAllFieldsToDefaults(){
     el.checked = el.hasAttribute('checked');
   });
 }
+
+// ============ SBA size standards (data lives in Supabase; loaded after sign-in) ============
+window.SBA_SIZE = window.SBA_SIZE || { rows:null, byLabel:{}, byCode:{}, alt:null, loadError:false, effectiveLabel:'' };
+function sbaEsc(s){ return (s==null?'':String(s)).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function sbaNaicsLabel(r){
+  var cap = r.basis==='receipts' ? '$'+Number(r.value).toFixed(1)+'M' : (r.basis==='employees' ? Number(r.value).toLocaleString('en-US')+' employees' : '$'+Number(r.value).toLocaleString('en-US')+'M assets');
+  return r.naics_code + (r.exception_label ? ' ('+r.exception_label+')' : '') + ' | ' + r.title + ' | ' + cap;
+}
+function sbaFindNaics(text){
+  var S = window.SBA_SIZE;
+  if(!S || !S.rows) return null;
+  var t = (text||'').trim();
+  if(!t) return null;
+  if(S.byLabel[t]) return S.byLabel[t];
+  var m = t.match(/^(\d{6})\b/);
+  return m ? (S.byCode[m[1]] || null) : null;
+}
+function sbaApplyNaicsSelection(){
+  var r = sbaFindNaics($('sbaEligNaics').value);
+  if(!r || r.basis==='assets') return;
+  $('sbaEligSizeBasis').value = r.basis;
+  $('sbaEligSizeStandard').value = r.basis==='receipts' ? Math.round(r.value*1e6) : Math.round(r.value);
+  if(typeof update==='function') update();
+}
+$('sbaEligNaics').addEventListener('change', sbaApplyNaicsSelection);
+$('sbaEligNaics').addEventListener('input', function(){ if(window.SBA_SIZE.byLabel[this.value.trim()]) sbaApplyNaicsSelection(); });
 
 update();
 
@@ -3160,6 +3247,7 @@ update();
     $('authGate').style.display = 'none';
     $('mainApp').style.display = 'block';
     applyUrlPrefill();
+    loadSbaSizeStandards();
     if(typeof loadFactoringLenders === 'function') loadFactoringLenders();
     if(typeof loadRecentScenarios === 'function') loadRecentScenarios();
   }
@@ -3194,6 +3282,46 @@ update();
     if(typeof update === 'function') update();
   }
 
+  // ---------- SBA size standards: full SBA table + alternative standard, from Supabase ----------
+  // Paged in 1,000-row ranges because PostgREST caps a single response; the table is ~1,000 rows.
+  async function loadSbaSizeStandards(){
+    var S = window.SBA_SIZE;
+    if(S.rows) return;
+    try{
+      var rows = [], from = 0, page = 1000;
+      while(true){
+        var res = await fetch(REST+'/sba_size_standards?is_current=eq.true&select=naics_code,exception_label,title,basis,value,footnote,effective_date,common_for_cobalt&order=common_for_cobalt.desc,naics_code.asc,exception_label.asc.nullsfirst', { headers: sbHeaders({'Range-Unit':'items','Range': from+'-'+(from+page-1)}) });
+        if(!res.ok) throw new Error('size table '+res.status);
+        var chunk = await res.json();
+        rows = rows.concat(chunk);
+        if(chunk.length < page) break;
+        from += page;
+      }
+      var altRes = await fetch(REST+'/sba_alternative_standard?is_current=eq.true&select=tangible_net_worth_max,avg_net_income_max,net_income_years,effective_date,source&order=effective_date.desc&limit=1', { headers: sbHeaders() });
+      var alt = altRes.ok ? (await altRes.json())[0] : null;
+      S.byLabel = {}; S.byCode = {};
+      var dl = $('sbaNaicsList'), html = '';
+      rows.forEach(function(r){
+        r.value = Number(r.value);
+        var label = sbaNaicsLabel(r);
+        S.byLabel[label] = r;
+        if(!r.exception_label) S.byCode[r.naics_code] = r;
+        html += '<option value="'+sbaEsc(label)+'">';
+      });
+      dl.innerHTML = html;
+      S.rows = rows;
+      if(alt){ alt.tangible_net_worth_max = Number(alt.tangible_net_worth_max); alt.avg_net_income_max = Number(alt.avg_net_income_max); }
+      S.alt = alt || null;
+      var eff = rows.length ? rows[0].effective_date : '';
+      S.effectiveLabel = 'Industry caps: SBA Table of Size Standards effective '+eff+' ('+rows.length+' codes). Alternative standard effective '+(alt?alt.effective_date:'n/a')+'. Applies to 7(a) and 504.';
+      S.loadError = false;
+    }catch(e){
+      S.loadError = true;
+      $('sbaEligNaicsInfo').textContent = 'Couldn\'t load SBA size table. Enter the size standard manually from sba.gov/size-standards.';
+    }
+    if(typeof update === 'function') update();
+  }
+
   // ---------- prefill from the client's latest Treasury Firepower Audit ----------
   // Pulls Base Case, Current, Year 0 EBITDA (never Potential or a projected year — sizing
   // debt capacity off optimization the client hasn't achieved yet would overstate what they
@@ -3224,6 +3352,36 @@ update();
       if(invUsed && $('inventoryBalance')){ $('inventoryBalance').value = Math.round(invUsed); applied.push('inventory'); }
       if(seniorDebt && $('existingSeniorDebt')){ $('existingSeniorDebt').value = Math.round(seniorDebt); applied.push('senior debt'); }
       if(existingDS && $('existingDebtService')){ $('existingDebtService').value = Math.round(existingDS); applied.push('debt service'); }
+
+      // SBA size inputs: only fill blanks, never overwrite what's there. These are the audit
+      // company's own figures; affiliates still have to be added by hand, and the hints say so.
+      // Receipts: average of current year plus any historical years the audit has (SBA uses up to 5).
+      var revYears = [num(is.revenue)].concat((d.histYears||[]).filter(function(y){ return y && y.revenue!==undefined && y.revenue!==''; }).map(function(y){ return num(y.revenue); })).filter(function(v){ return v>0; }).slice(0,5);
+      if(revYears.length && $('sbaEligRevenue') && $('sbaEligRevenue').value===''){
+        $('sbaEligRevenue').value = Math.round(revYears.reduce(function(a,b){return a+b;},0)/revYears.length);
+        applied.push('SBA receipts (avg of '+revYears.length+' yr'+(revYears.length>1?'s':'')+')');
+      }
+      // Tangible net worth = total assets - total liabilities - goodwill - other intangibles,
+      // using the audit's own chart of accounts (depreciation rows are stored positive and subtracted).
+      var bv = function(k){ return num(bs[k] && bs[k].cur); };
+      var hasBS = ['cash','arNet','inv','property','equipment','seniorTerm','ap'].some(function(k){ return bs[k] && bs[k].cur!==undefined && bs[k].cur!==''; });
+      if(hasBS && $('sbaEligTNW') && $('sbaEligTNW').value===''){
+        var totalAssets = bv('cash')+bv('arNet')+bv('inv')+bv('otherCA')
+          +(bv('property')-bv('propertyDep'))+(bv('equipment')-bv('equipmentDep'))+(bv('vehicles')-bv('vehiclesDep'))
+          +bv('notesRec')+bv('goodwill')+bv('otherIntangibles')+bv('ltInvest')+bv('otherAssets');
+        var totalLiab = bv('ap')+bv('accrued')+bv('cc')+bv('revolver')+bv('loc')+bv('otherCL')
+          +bv('seniorTerm')+bv('subDebt')+bv('shareholderLoans')+bv('otherLTD');
+        $('sbaEligTNW').value = Math.round(totalAssets-totalLiab-bv('goodwill')-bv('otherIntangibles'));
+        applied.push('tangible net worth');
+      }
+      // Net income: current year only (revenue - COGS - opex - D&A - interest - tax). SBA wants a
+      // 2-year average, so this is flagged in the tag as a single year for the user to adjust.
+      if(num(is.revenue) && $('sbaEligNetIncome') && $('sbaEligNetIncome').value===''){
+        var ex2 = d.ex2 || {};
+        var niCur = num(is.revenue)-num(is.cogs)-num(is.opex)-num(ex2.existingDA)-num(is.interestExpense)-num(is.taxExpense);
+        $('sbaEligNetIncome').value = Math.round(niCur);
+        applied.push('net income (current yr only, SBA uses 2-yr avg)');
+      }
 
       if(applied.length){
         var tag = $('auditPrefillTag');
